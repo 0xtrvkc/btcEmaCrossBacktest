@@ -1422,14 +1422,20 @@ if (window.Chart && window.ChartZoom){ Chart.register(window.ChartZoom); }
 /* ======================================================================
    STATE
 ====================================================================== */
-const BASE_URL = "https://raw.githubusercontent.com/0xtrvkc/dynamic-btc-analytics-dashboard/main/";
-const TF_URLS = {
-  '1h': BASE_URL + 'btc_1h_price.json',
-  '4h': BASE_URL + 'btc_4h_price.json',
-  '1d': BASE_URL + 'btc_daily_price.json'
-};
+// Data sources, tried in order. When a browser extension, ISP or DNS filter
+// blocks raw.githubusercontent.com ("Failed to fetch"), the jsDelivr CDN mirror
+// serves the same files; data/ is a same-origin snapshot used as a last resort
+// (refresh it with `node scripts/sync_data.mjs`).
+const DATA_SOURCES = [
+  "https://raw.githubusercontent.com/0xtrvkc/dynamic-btc-analytics-dashboard/main/",
+  "https://cdn.jsdelivr.net/gh/0xtrvkc/dynamic-btc-analytics-dashboard@main/",
+  "data/"
+];
+const SOURCE_TIMEOUT_MS = 20000;
+const TF_FILES = { '1h':'btc_1h_price.json', '4h':'btc_4h_price.json', '1d':'btc_daily_price.json' };
+const TF_URLS = Object.fromEntries(Object.entries(TF_FILES).map(([tf,f])=>[tf,DATA_SOURCES.map(base=>base+f)]));
 const TF_LABELS = { '1h':'HOURLY', '4h':'4-HOUR', '1d':'DAILY' };
-const MVRV_URL = BASE_URL + 'mvrv.json';
+const MVRV_URL = DATA_SOURCES.map(base=>base+'mvrv.json');
 const HALVING_DATES = [
   { date:'2012-11-28', label:'1st Halving' },
   { date:'2016-07-09', label:'2nd Halving' },
@@ -1437,7 +1443,7 @@ const HALVING_DATES = [
   { date:'2024-04-20', label:'4th Halving' },
   { date:'2028-03-26', label:'5th (Est.)' }
 ];
-let DATA_URL = TF_URLS['4h'];
+let DATA_URL = TF_URLS['4h'][0];
 let RAW = { dates: [], prices: [], mvrv: [] };  // full parsed series, ascending by date
 let MVRV_RECORDS = null; // Sorted timestamped observations; refreshed explicitly and reused across timeframe switches
 let charts = { price:null, equity:null, rolling:null, mvrv:null, drawdown:null, pnlHist:null, durationScatter:null, rsi:null, macd:null, trendEff:null, atr:null, bb:null,
@@ -2193,12 +2199,31 @@ async function contentHash(text){
   if(globalThis.crypto?.subtle){const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));return 'sha256:'+Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,'0')).join('');}
   let h=2166136261;for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);return 'fnv1a32:'+(h>>>0).toString(16).padStart(8,'0');
 }
-async function fetchJson(url,signal){
-  const res=await fetch(url,{cache:'no-store',...(signal?{signal}:{})});
-  if(!res.ok)throw new Error('Request failed ('+res.status+').');
-  const text=await res.text();let json;
+async function fetchJsonFrom(url,signal){
+  // Per-source timeout so a silently dropped connection falls through to the next mirror.
+  const ctl=new AbortController(),onAbort=()=>ctl.abort();let timedOut=false;
+  const timer=setTimeout(()=>{timedOut=true;ctl.abort();},SOURCE_TIMEOUT_MS);
+  signal?.addEventListener('abort',onAbort,{once:true});if(signal?.aborted)ctl.abort();
+  let res,text;
+  try{
+    res=await fetch(url,{cache:'no-store',signal:ctl.signal});
+    if(!res.ok)throw new Error('Request failed ('+res.status+').');
+    text=await res.text();
+  }catch(error){if(timedOut&&!signal?.aborted)throw new Error('Request timed out.');throw error;}
+  finally{clearTimeout(timer);signal?.removeEventListener('abort',onAbort);}
+  let json;
   try{json=JSON.parse(text);}catch(e){throw new Error('The data source returned invalid JSON.');}
-  return {json,hash:await contentHash(text),fetchedAt:new Date().toISOString(),url};
+  return {json,hash:await contentHash(text),fetchedAt:new Date().toISOString(),url:typeof location!=='undefined'?new URL(url,location.href).href:url};
+}
+// Accepts one URL or a list of mirrors; returns the first source that parses (and passes validate, if given).
+async function fetchJson(urls,signal,validate){
+  const list=Array.isArray(urls)?urls:[urls],errors=[];
+  for(const url of list){
+    if(signal?.aborted)throw new DOMException('Aborted','AbortError');
+    try{const result=await fetchJsonFrom(url,signal);if(validate)result.value=validate(result.json);return result;}
+    catch(error){if(error.name==='AbortError'||signal?.aborted)throw error;errors.push(error.message);console.warn('Data source failed: '+url,error);}
+  }
+  throw new Error(list.length>1?'All '+list.length+' data sources failed (last error: '+errors.at(-1)+').':errors[0]);
 }
 function normalizePrices(json,timeframe){
   if(!json||typeof json!=='object'||Array.isArray(json))throw new Error('Expected a timestamp-to-price object.');
@@ -2235,8 +2260,8 @@ async function loadMvrvOnce(force=false){
   if(MVRV_RECORDS&&!force)return MVRV_RECORDS;
   MVRV_REQUEST=(async()=>{
     try{
-      const result=await fetchJson(MVRV_URL);const records=normalizeMvrv(result.json);
-      MVRV_RECORDS=records;MVRV_META={hash:result.hash,fetchedAt:result.fetchedAt,url:MVRV_URL};MVRV_ERROR=null;return records;
+      const result=await fetchJson(MVRV_URL,null,normalizeMvrv);const records=result.value;
+      MVRV_RECORDS=records;MVRV_META={hash:result.hash,fetchedAt:result.fetchedAt,url:result.url};MVRV_ERROR=null;return records;
     }catch(error){MVRV_ERROR=error.message;MVRV_RECORDS=null;MVRV_META=null;throw error;}
     finally{MVRV_REQUEST=null;}
   })();
@@ -2258,11 +2283,11 @@ async function loadData(timeframe=state.timeframe,forceMvrv=false){
   const token=++DATA_REQUEST_ID;DATA_CONTROLLER?.abort();const controller=new AbortController();DATA_CONTROLLER=controller;DATA_PENDING=true;
   $('exportSnapBtn').disabled=true;
   try{
-    const [pricePayload,mvrvResult]=await Promise.all([fetchJson(TF_URLS[timeframe],controller.signal),loadMvrvOnce(forceMvrv).catch(()=>null)]);
-    const price=normalizePrices(pricePayload.json,timeframe);
+    const [pricePayload,mvrvResult]=await Promise.all([fetchJson(TF_URLS[timeframe],controller.signal,json=>normalizePrices(json,timeframe)),loadMvrvOnce(forceMvrv).catch(()=>null)]);
+    const price=pricePayload.value;
     if(token!==DATA_REQUEST_ID)return false;
     RAW={dates:price.dates,prices:price.prices,mvrv:alignMvrv(price.dates,mvrvResult)};
-    state.timeframe=timeframe;DATA_URL=TF_URLS[timeframe];
+    state.timeframe=timeframe;DATA_URL=pricePayload.url;
     DATA_META={timeframe,url:DATA_URL,hash:pricePayload.hash,fetchedAt:pricePayload.fetchedAt,missingBars:price.missingBars};
     computeAnalysisIndicators();
     return true;

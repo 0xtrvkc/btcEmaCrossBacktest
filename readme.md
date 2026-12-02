@@ -215,7 +215,15 @@ Price and MVRV data come from [`0xtrvkc/dynamic-btc-analytics-dashboard`](https:
 - `btc_daily_price.json`
 - `mvrv.json`
 
-The latest files are fetched when the page loads, when the timeframe changes, or when Refresh is pressed. The page does not stream live prices. New valid observations and future cycles are consumed automatically; no hard-coded final date is used.
+The latest files are fetched when the page loads, when the timeframe changes, or when Refresh is pressed. The page does not stream live prices.
+
+Each file is tried from three sources in order, moving on if one fails or takes longer than 20 seconds:
+
+1. `raw.githubusercontent.com` (the upstream repository),
+2. the jsDelivr CDN mirror of the same repository (`cdn.jsdelivr.net/gh/...`), for networks, DNS filters or browser extensions that block `raw.githubusercontent.com` (shows up as "Failed to fetch"),
+3. the same-origin snapshot in `data/`, as a last resort. Refresh it with `node scripts/sync_data.mjs`; the script validates every file and refuses to replace good data with a shorter or older series.
+
+The source that actually served the data is recorded in the run manifest. New valid observations and future cycles are consumed automatically; no hard-coded final date is used.
 
 Validation rejects non-positive prices, malformed timestamps, off-grid bars, invalid MVRV values, and conflicting duplicate MVRV observations. Missing expected price bars are counted and disclosed. They are not forward-filled.
 
